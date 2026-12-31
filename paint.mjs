@@ -163,45 +163,111 @@ export const step = (page, target) => page.evaluate(({ x, y, name, picked }) => 
   return 'clicked';
 }, target);
 
-async function placePixel(page, target, log) {
+// The first tab that shows the question, if any.
+async function askingTab(pages) {
+  for (const p of pages) if (await p.evaluate(() => document.body.innerText.includes('Are you there?'))) return p;
+}
+
+async function placePixel(page, target, shared, log) {
   let picked = false, clicks = 0, quiet = Date.now();
   while (clicks < 3) {
+    // While any tab shows the question, every tab waits.
+    while (shared.asking && !shared.over) { await sleep(200); quiet = Date.now(); }
     const state = await step(page, { ...target, picked });
     if (state === 'done') return true;
     if (state === 'check') {
-      log('\n\x07"Are you there?" is showing. Answer it in the browser window.');
-      await page.bringToFront();
-      while ((await step(page, { ...target, picked: false })) === 'check') await sleep(1000);
-      picked = false; quiet = Date.now();
+      if (shared.asking) continue;
+      shared.asking = true;
+      for (let tab; (tab = await askingTab(shared.pages));) {
+        log('\n\x07"Are you there?" is showing. Answer it in the browser window.');
+        await tab.bringToFront();
+        while (await askingTab([tab])) await sleep(500);
+      }
+      shared.asking = false; picked = false; quiet = Date.now();
     } else if (state === 'limited') {
-      await sleep(3000); quiet = Date.now();
+      await sleep(3000);
     } else if (state === 'picked') {
-      picked = true; await sleep(50);
+      picked = true; await sleep(10);
     } else if (state === 'clicked') {
-      clicks++; quiet = Date.now();
+      clicks++;
       // Give the save up to 5 seconds to show, then look again.
-      for (let k = 0; k < 50; k++) {
-        await sleep(100);
+      for (const end = Date.now() + 5000; Date.now() < end;) {
+        await sleep(30);
         const s = await page.evaluate(({ x, y, name }) => {
-          if (document.body.innerText.includes('Are you there?')) return 'check';
+          const text = document.body.innerText;
+          if (text.includes('Are you there?')) return 'check';
           const c = document.querySelector('.pixel-line .coords')?.innerText.match(/(-?\d+)\s*,\s*(-?\d+)/);
-          return c && +c[1] === x && +c[2] === y
-            && document.querySelector('.pixel-line .pixel-story')?.textContent.split('·')[0].trim() === name ? 'done' : '';
+          if (c && +c[1] === x && +c[2] === y
+            && document.querySelector('.pixel-line .pixel-story')?.textContent.split('·')[0].trim() === name) return 'done';
+          return text.includes('not ready yet') ? 'refused' : '';
         }, target);
         if (s === 'done') return true;
-        if (s === 'check') { clicks--; break; }
+        if (s) {
+          clicks--;
+          // The account's cooldown is shared, so another tab may have used this turn.
+          if (s === 'refused') await sleep(1000);
+          break;
+        }
       }
       picked = false;
     } else {
-      if (Date.now() - quiet > 15 * 60_000) throw Error('Nothing moved for 15 minutes. The canvas may be closed or paused.');
-      await sleep(state === 'cooldown' ? 200 : 60);
+      await sleep(state === 'cooldown' ? 100 : 20);
     }
+    if (Date.now() - quiet > 15 * 60_000) throw Error('Nothing moved for 15 minutes. The canvas may be closed or paused.');
   }
   return false;
 }
 
+// Two drawing tabs, one tab that fixes mistakes and otherwise draws at 75% speed, one tab that keeps checking.
+async function runCrew(pages, canvas, targets, board, { settle, watch, log }) {
+  const [drawer1, drawer2, fixer, checker] = pages;
+  const wrong = (b, t) => b.at(t.x, t.y) !== t.n;
+  const queue = targets.filter(t => wrong(board, t)), fixes = [], shared = { asking: false, pages };
+  for (const t of queue) t.pending = true;
+  const total = queue.length, started = Date.now();
+  let placed = 0, drawn = total === 0;
+
+  const work = async (page, isFixer) => {
+    let failed = 0;
+    while (!shared.over) {
+      const t = (isFixer && fixes.shift()) || queue.shift();
+      if (!t) { await sleep(200); continue; }
+      const began = Date.now();
+      if (await placePixel(page, t, shared, log)) {
+        placed++; failed = 0; t.pending = false; t.at = Date.now();
+      } else {
+        fixes.push(t);
+        if (++failed >= 5) throw Error('5 pixels in a row were refused, so drawing stopped.');
+      }
+      if (isFixer && !fixes.length) await sleep((Date.now() - began) / 3);
+    }
+  };
+
+  const check = async () => {
+    for (let shown = 0; !shared.over;) {
+      await sleep(Math.min(settle, 5000));
+      const asked = Date.now(), now = await readBoard(checker, canvas.id);
+      // The canvas download runs behind the live canvas, so fresh pixels are left for a later round.
+      const bad = targets.filter(t => !t.pending && !(t.at > asked - settle) && wrong(now, t));
+      for (const t of bad) { t.pending = true; fixes.push(t); }
+      const left = targets.filter(t => t.pending).length;
+      if (bad.length) log(`\n${bad.length} wrong pixels found, fixing.`);
+      if (left && Date.now() - shown > 10_000) {
+        shown = Date.now();
+        const rate = placed / (shown - started) * 60_000;
+        log(`${left} pixels left, ${Math.round(rate)}/min${rate ? `, about ${Math.ceil(left / rate)} min` : ''}`);
+      }
+      if (left || targets.some(t => t.at > asked - settle)) continue;
+      if (!watch) return { placed, left: 0 };
+      if (!drawn) log('Done. Watching for changed pixels. Press Ctrl+C to stop.');
+      drawn = true;
+    }
+  };
+  return Promise.race([work(drawer1), work(drawer2), work(fixer, true), check()]).finally(() => { shared.over = true; });
+}
+
 export async function main({ ask, log = console.log, site = SITE, profile = path.join(homedir(), '.place-painter', 'profile'),
-  headless = false, channel, preview = path.resolve('preview.png'), settle = 100_000 }) {
+  headless = false, channel, preview = path.resolve('preview.png'), settle = 100_000, watch = true }) {
   const until = async (question, parse, problem) => {
     for (;;) {
       const v = await parse(await ask(question));
@@ -238,27 +304,18 @@ export async function main({ ask, log = console.log, site = SITE, profile = path
     await savePreview(tools, size, indexes, palette, preview);
     await tools.close();
     const targets = indexes.map((n, i) => ({ n, x: pos.x + i % size.w, y: pos.y + Math.floor(i / size.w), name: palette[n]?.name })).filter(t => t.n >= 0);
-    const wrong = b => targets.filter(t => b.at(t.x, t.y) !== t.n);
-    let todo = wrong(board);
-    log(`Preview saved: ${preview}\n${todo.length} pixels to place. Existing pixels there are overwritten.`);
-    if (!/^y(es)?$/i.test((await ask('Start drawing? (y/n): ')).trim())) return { placed: 0, left: todo.length };
+    const left = targets.filter(t => board.at(t.x, t.y) !== t.n).length;
+    log(`Preview saved: ${preview}\n${left} pixels to place. Existing pixels there are overwritten.`);
+    if (!/^y(es)?$/i.test((await ask('Start drawing? (y/n): ')).trim())) return { placed: 0, left };
 
-    let placed = 0, failed = 0;
-    for (let pass = 0; pass < 3 && todo.length; pass++) {
-      const started = Date.now();
-      for (const [i, t] of todo.entries()) {
-        if (await placePixel(page, t, log)) { placed++; failed = 0; } else if (++failed >= 5) throw Error('5 pixels in a row were refused, so drawing stopped.');
-        const minutes = (Date.now() - started) / (i + 1) * (todo.length - i - 1) / 60_000;
-        if (process.stdout.isTTY) process.stdout.write(`\r${i + 1}/${todo.length} pixels, about ${Math.ceil(minutes)} min left   `);
-        else if ((i + 1) % 100 === 0) log(`${i + 1}/${todo.length} pixels`);
-      }
-      log('\nChecking the canvas...');
-      // The canvas download runs behind the live canvas.
-      await sleep(settle);
-      todo = wrong(await readBoard(page, canvas.id));
-    }
-    log(todo.length ? `${todo.length} pixels still differ. Run again to fix.` : 'Done.');
-    return { placed, left: todo.length };
+    log('Opening 4 tabs...');
+    const pages = [page, ...await Promise.all([1, 2, 3].map(async () => {
+      const p = await browser.newPage();
+      await p.goto(site);
+      await waitForSignIn(p, site, log);
+      return p;
+    }))];
+    return await runCrew(pages, canvas, targets, await readBoard(page, canvas.id), { settle, watch, log });
   } finally {
     await browser.close().catch(() => {});
   }
