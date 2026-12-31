@@ -1,0 +1,14 @@
+{
+  "name": "place-painter",
+  "version": "1.0.0",
+  "description": "Draws an image on place.trulyno.dev, one pixel at a time, from your own signed-in browser.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "postinstall": "playwright install chromium",
+    "start": "node paint.mjs",
+    "test": "node --test"
+  },
+  "dependencies": { "playwright": "^1.66.1" }
+}
